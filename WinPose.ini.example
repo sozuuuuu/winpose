@@ -1,0 +1,36 @@
+; WinPose configuration file
+; Rename to WinPose.ini next to WinPose.exe (auto-created on first run).
+; Changes saved to this file are automatically reloaded on next open.
+
+[General]
+; Show a minimized taskbar launcher button (clicking it toggles the switcher)
+ShowTaskbarButton=true
+
+[Backdrop]
+; Optional custom wallpaper image path (or choose from the tray menu)
+Image=
+; Backdrop opacity (0-255, default: 170)
+Alpha=170
+
+[Layout]
+; Default layout mode: expose or grid
+Default=expose
+; Tile width in logical px (at 100% DPI) for grid layout
+TileWidth=360
+
+[Hotkeys]
+; Also toggle the switcher with mouse side back button (XButton1)
+MouseBackButton=true
+; Comma-separated exe names where XButton1 is passed through (e.g. games)
+MouseBackExclude=
+
+[Animation]
+Enabled=true
+OpenMs=165
+MorphMs=140
+
+[Exclude]
+; Comma-separated rules to hide windows from the switcher
+Processes=
+Titles=
+Classes=

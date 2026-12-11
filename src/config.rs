@@ -1,12 +1,9 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-use windows::core::PCWSTR;
-use windows::Win32::System::WindowsProgramming::{
-    GetPrivateProfileStringW, WritePrivateProfileStringW,
-};
 
 use crate::layout::LayoutMode;
 
@@ -155,63 +152,57 @@ impl Config {
     }
 
     pub fn reload_from_disk(&mut self) {
-        self.show_taskbar_button =
-            parse_bool(&read_ini_string(&self.ini_path, "General", "ShowTaskbarButton", "true"), true);
+        let text = read_text_auto(&self.ini_path).unwrap_or_default();
+        let map = parse_ini(&text);
 
-        self.backdrop_image = read_ini_string(&self.ini_path, "Backdrop", "Image", "");
-        let alpha_str = read_ini_string(&self.ini_path, "Backdrop", "Alpha", "170");
-        self.backdrop_alpha = alpha_str
+        let get = |section: &str, key: &str, default: &str| -> String {
+            map.get(&(section.to_ascii_lowercase(), key.to_ascii_lowercase()))
+                .cloned()
+                .unwrap_or_else(|| default.to_string())
+        };
+
+        self.show_taskbar_button = parse_bool(&get("General", "ShowTaskbarButton", "true"), true);
+
+        self.backdrop_image = get("Backdrop", "Image", "");
+        self.backdrop_alpha = get("Backdrop", "Alpha", "170")
             .trim()
             .parse::<i32>()
             .unwrap_or(170)
             .clamp(0, 255) as u8;
 
-        let layout_str = read_ini_string(&self.ini_path, "Layout", "Default", "expose");
-        self.default_layout = if layout_str.trim().eq_ignore_ascii_case("grid") {
+        self.default_layout = if get("Layout", "Default", "expose")
+            .trim()
+            .eq_ignore_ascii_case("grid")
+        {
             LayoutMode::Grid
         } else {
             LayoutMode::Expose
         };
-        let tile_w_str = read_ini_string(&self.ini_path, "Layout", "TileWidth", "360");
-        self.tile_width = tile_w_str
+        self.tile_width = get("Layout", "TileWidth", "360")
             .trim()
             .parse::<f32>()
             .unwrap_or(360.0)
             .clamp(160.0, 800.0);
 
-        self.mouse_back_button = parse_bool(
-            &read_ini_string(&self.ini_path, "Hotkeys", "MouseBackButton", "true"),
-            true,
-        );
-        self.mouse_back_exclude = parse_csv_lower(&read_ini_string(
-            &self.ini_path,
-            "Hotkeys",
-            "MouseBackExclude",
-            "",
-        ));
+        self.mouse_back_button = parse_bool(&get("Hotkeys", "MouseBackButton", "true"), true);
+        self.mouse_back_exclude = parse_csv_lower(&get("Hotkeys", "MouseBackExclude", ""));
 
-        self.animation_enabled = parse_bool(
-            &read_ini_string(&self.ini_path, "Animation", "Enabled", "true"),
-            true,
-        );
-        self.open_anim_ms = read_ini_string(&self.ini_path, "Animation", "OpenMs", "165")
+        self.animation_enabled = parse_bool(&get("Animation", "Enabled", "true"), true);
+        self.open_anim_ms = get("Animation", "OpenMs", "165")
             .trim()
             .parse::<f32>()
             .unwrap_or(165.0)
             .clamp(0.0, 1000.0);
-        self.morph_anim_ms = read_ini_string(&self.ini_path, "Animation", "MorphMs", "140")
+        self.morph_anim_ms = get("Animation", "MorphMs", "140")
             .trim()
             .parse::<f32>()
             .unwrap_or(140.0)
             .clamp(0.0, 1000.0);
 
-        let proc_raw = read_ini_string(&self.ini_path, "Exclude", "Processes", "");
-        let title_raw = read_ini_string(&self.ini_path, "Exclude", "Titles", "");
-        let class_raw = read_ini_string(&self.ini_path, "Exclude", "Classes", "");
         self.exclude = ExcludeConfig {
-            processes: parse_csv_lower(&proc_raw),
-            titles: parse_csv_lower(&title_raw),
-            classes: parse_csv_lower(&class_raw),
+            processes: parse_csv_lower(&get("Exclude", "Processes", "")),
+            titles: parse_csv_lower(&get("Exclude", "Titles", "")),
+            classes: parse_csv_lower(&get("Exclude", "Classes", "")),
         };
         self.ini_mtime = file_mtime(&self.ini_path);
     }
@@ -219,12 +210,13 @@ impl Config {
     pub fn save_backdrop(&mut self, image: String, alpha: u8) {
         self.backdrop_image = image;
         self.backdrop_alpha = alpha;
-        write_ini_string(&self.ini_path, "Backdrop", "Image", &self.backdrop_image);
-        write_ini_string(
+        let alpha_str = self.backdrop_alpha.to_string();
+        update_ini_keys(
             &self.ini_path,
-            "Backdrop",
-            "Alpha",
-            &self.backdrop_alpha.to_string(),
+            &[
+                ("Backdrop", "Image", &self.backdrop_image),
+                ("Backdrop", "Alpha", &alpha_str),
+            ],
         );
         self.ini_mtime = file_mtime(&self.ini_path);
     }
@@ -250,9 +242,117 @@ impl Config {
 
     fn save_excluded_processes(&mut self) {
         let joined = self.exclude.processes.join(", ");
-        write_ini_string(&self.ini_path, "Exclude", "Processes", &joined);
+        update_ini_keys(&self.ini_path, &[("Exclude", "Processes", &joined)]);
         self.ini_mtime = file_mtime(&self.ini_path);
     }
+}
+
+/// Reads UTF-8 (with or without BOM) or UTF-16 LE/BE (with BOM) INI files cleanly.
+fn read_text_auto(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        Some(String::from_utf16_lossy(&units))
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
+            .collect();
+        Some(String::from_utf16_lossy(&units))
+    } else {
+        let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        Some(String::from_utf8_lossy(slice).into_owned())
+    }
+}
+
+fn parse_ini(text: &str) -> HashMap<(String, String), String> {
+    let mut map = HashMap::new();
+    let mut section = String::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if !key.is_empty() {
+                map.insert((section.clone(), key), val);
+            }
+        }
+    }
+    map
+}
+
+/// Updates specified `(section, key, value)` pairs in a UTF-8 INI file while preserving comments.
+fn update_ini_keys(path: &Path, updates: &[(&str, &str, &str)]) {
+    let existing = read_text_auto(path).unwrap_or_else(|| DEFAULT_INI_TEMPLATE.to_string());
+    let updated = apply_ini_updates(&existing, updates);
+    let _ = fs::write(path, updated);
+}
+
+fn apply_ini_updates(text: &str, updates: &[(&str, &str, &str)]) -> String {
+    let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+
+    for &(target_sec, target_key, new_val) in updates {
+        let mut current_sec = String::new();
+        let mut found_line = None;
+        let mut sec_insert_idx = None;
+
+        for (i, raw) in lines.iter().enumerate() {
+            let trimmed = raw.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                current_sec = trimmed[1..trimmed.len() - 1].trim().to_string();
+                if current_sec.eq_ignore_ascii_case(target_sec) {
+                    sec_insert_idx = Some(i + 1);
+                }
+                continue;
+            }
+            if current_sec.eq_ignore_ascii_case(target_sec) {
+                if !trimmed.is_empty() && !trimmed.starts_with(';') && !trimmed.starts_with('#') {
+                    if let Some((k, _)) = trimmed.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case(target_key) {
+                            found_line = Some(i);
+                            break;
+                        }
+                    }
+                    sec_insert_idx = Some(i + 1);
+                } else if trimmed.starts_with(';') || trimmed.starts_with('#') {
+                    sec_insert_idx = Some(i + 1);
+                }
+            }
+        }
+
+        let formatted = format!("{target_key}={new_val}");
+        if let Some(idx) = found_line {
+            lines[idx] = formatted;
+        } else if let Some(idx) = sec_insert_idx {
+            lines.insert(idx, formatted);
+        } else {
+            if !lines.is_empty() && !lines.last().unwrap().trim().is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(format!("[{target_sec}]"));
+            lines.push(formatted);
+        }
+    }
+
+    let mut out = lines.join("\r\n");
+    if !out.ends_with("\r\n") {
+        out.push_str("\r\n");
+    }
+    out
 }
 
 fn parse_bool(raw: &str, default: bool) -> bool {
@@ -286,39 +386,6 @@ pub fn path_to_wide(p: &Path) -> Vec<u16> {
     p.as_os_str().encode_wide().chain(Some(0)).collect()
 }
 
-fn read_ini_string(path: &Path, section: &str, key: &str, default: &str) -> String {
-    let section_w = to_wide(section);
-    let key_w = to_wide(key);
-    let default_w = to_wide(default);
-    let path_w = path_to_wide(path);
-    let mut buf = vec![0u16; 2048];
-    let len = unsafe {
-        GetPrivateProfileStringW(
-            PCWSTR(section_w.as_ptr()),
-            PCWSTR(key_w.as_ptr()),
-            PCWSTR(default_w.as_ptr()),
-            Some(&mut buf),
-            PCWSTR(path_w.as_ptr()),
-        )
-    };
-    String::from_utf16_lossy(&buf[..len as usize])
-}
-
-fn write_ini_string(path: &Path, section: &str, key: &str, value: &str) {
-    let section_w = to_wide(section);
-    let key_w = to_wide(key);
-    let value_w = to_wide(value);
-    let path_w = path_to_wide(path);
-    unsafe {
-        let _ = WritePrivateProfileStringW(
-            PCWSTR(section_w.as_ptr()),
-            PCWSTR(key_w.as_ptr()),
-            PCWSTR(value_w.as_ptr()),
-            PCWSTR(path_w.as_ptr()),
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,5 +416,29 @@ mod tests {
         assert!(!parse_bool("false", true));
         assert!(!parse_bool("0", true));
         assert!(parse_bool("invalid", true));
+    }
+
+    #[test]
+    fn utf8_japanese_path_roundtrip_works() {
+        let path = r"C:\Users\example\OneDrive\画像\wallpaper.jpg";
+        let updated = apply_ini_updates(
+            DEFAULT_INI_TEMPLATE,
+            &[("Backdrop", "Image", path), ("Backdrop", "Alpha", "220")],
+        );
+        let parsed = parse_ini(&updated);
+        assert_eq!(
+            parsed
+                .get(&("backdrop".to_string(), "image".to_string()))
+                .map(String::as_str),
+            Some(path)
+        );
+        assert_eq!(
+            parsed
+                .get(&("backdrop".to_string(), "alpha".to_string()))
+                .map(String::as_str),
+            Some("220")
+        );
+        // Preserves comments
+        assert!(updated.contains("; WinPose configuration file"));
     }
 }
